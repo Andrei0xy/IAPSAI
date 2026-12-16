@@ -25,9 +25,17 @@ from urllib.request import urlopen
 
 FIELDS = ["url", "source_page", "competition", "subject", "school_year",
           "stage", "grades", "round_type", "language", "document_type"]
-MARKER = re.compile(
-    r"(?im)^[ \t]*(?:problema[ \t]+[0-9]+|subiectul[ \t]+(?:[IVXLCDM]+|[0-9]+))"
-    r"(?=[ \t\r.:)–—-]|$)"
+POINTS = r"[0-9]+(?:[,.][0-9]+)?[ \t]*"
+SCORE = rf"\([ \t]*{POINTS}(?:(?:de[ \t]+)?puncte?|p\.?)[ \t]*\)"
+# A separate table cell can put "22p" before the title on the same row.
+TITLE = (rf"(?:(?:{POINTS}p\.?|{SCORE})[ \t]+)?"
+         r"(?P<label>problema[ \t]+[0-9]+|subiectul[ \t]+(?:[IVXLCDM]+|[0-9]+))")
+MARKER = re.compile(rf"^[ \t]*{TITLE}(?=[ \t\r.:)–—-]|$)", re.I | re.M)
+ORDERED_HEADING = re.compile(rf"{TITLE}\s*[.:)]?\s*(?:{SCORE})?", re.I)
+SUBPART_SCORE = re.compile(rf"^[ \t]*{SCORE}[ \t]*(?=[a-z][.)])", re.I | re.M)
+NAMED_FOOTER = re.compile(
+    r"(?im)^[ \t]*(?:timp(?:ul)? de lucru[ \t]*:[ \t]*(?:\d+|trei) or[ăae]\b"
+    r"|etapa (?:local[ăa]|jude[țţt]ean[ăa]|na[țţt]ional[ăa]) ONM[ \t]*[-–—])"
 )
 # Only try short numeric headings when the document has no named headings.
 # Do not split dates, decimal numbers or dotted continuations such as "1.25".
@@ -35,14 +43,48 @@ NUMERIC_MARKER = re.compile(
     r"(?m)^[ \t]*([1-9]\d?)[ \t]*[.)](?=\s|[A-ZĂÂÎȘȚŞŢ]|[a-z][.)]|$)"
 )
 EXAM_FOOTER = re.compile(
-    r"(?im)^[ \t]*(?:not[ăa][ \t]*:?\s*)?toate\s+subiectele\s+sunt\s+obligatorii\b"
+    r"(?im)^[ \t]*(?:not[ăa][ \t]*:?\s*)?(?:1[ \t]*[.)]\s*)?"
+    r"toate\s+subiectele\s+sunt\s+obligatorii\b"
 )
 LIMIT = 40 * 1024 * 1024
-SCORE = r"\([ \t]*[0-9]+(?:[,.][0-9]+)?[ \t]+puncte?[ \t]*\)"
-ORDERED_HEADING = re.compile(
-    rf"((?:Problema\s+[0-9]+|Subiectul\s+(?:[0-9]+|[IVXLCDM]+)))\s*([.:)]?)\s*({SCORE})?",
-    re.IGNORECASE,
+INLINE_SCORE = re.compile(rf"[ \t]*{SCORE}", re.I)
+# Only recognize a complete source line at the end of a question.
+_NAME = r"[A-ZĂÂÎȘȚ][a-zăâîșț]+(?:-[A-ZĂÂÎȘȚ][a-zăâîșț]+)*"
+_BYLINE = rf"{_NAME}(?: (?:și )?{_NAME})+, {_NAME}"
+CREDIT = re.compile(
+    rf"Gazeta Matematică(?: \d{{1,2}}/\d{{4}}(?: \(Supliment\))?)?|"
+    rf"Manual Matematică, clasa a [IVX]+-a|{_BYLINE}(?:, {_BYLINE})*|[A-ZĂÂÎȘȚ]\. {_NAME}"
 )
+
+
+def question_text(pages):
+    """Keep instructions in documents.jsonl, out of the list of question numbers."""
+    joined = "\f\n".join(pages)
+    # The same sentence often appears in the header, before the first question.
+    named = list(MARKER.finditer(joined))
+    if named:
+        footer = NAMED_FOOTER.search(joined, max(named[-1].end(), joined.rfind("\f") + 1))
+        return joined[:footer.start()] if footer else joined
+    first = NUMERIC_MARKER.search(joined)
+    if first:
+        for footer in EXAM_FOOTER.finditer(joined, max(first.end(), joined.rfind("\f") + 1)):
+            if not has_later_question(joined[footer.end():], footer[0]):
+                return joined[:footer.start()]
+    return joined
+
+
+def has_later_question(text, instruction):
+    """A repeated instruction above the next page's questions is a header."""
+    numbered_note = bool(re.search(r"1[ \t]*[.)]", instruction))
+    for marker in NUMERIC_MARKER.finditer(text):
+        if not numbered_note or INLINE_SCORE.match(text, marker.end()):
+            return True
+    return False
+
+
+def credit_line(text):
+    line = " ".join(clean(text).split())
+    return line if CREDIT.fullmatch(line) else None
 
 
 class Links(HTMLParser):
@@ -145,7 +187,7 @@ def metadata_from_pdf(pages):
     school_year = re.search(r"\b(20[0-9]{2}) *[-–—/] *(20[0-9]{2})\b", folded)
     months = ("ianuarie februarie martie aprilie mai iunie iulie august "
               "septembrie octombrie noiembrie decembrie").split()
-    date = re.search(r"\b[0-9]{1,2} +(" + "|".join(months) + r") +(20[0-9]{2})\b", folded)
+    date = re.search(r"\b(" + "|".join(months) + r") +(20[0-9]{2})\b", folded)
     if school_year and int(school_year[2]) == int(school_year[1]) + 1:
         metadata["school_year"] = f"{school_year[1]}-{school_year[2]}"
     elif date:
@@ -162,7 +204,8 @@ def metadata_from_pdf(pages):
         metadata["document_type"] = "barem"
     elif re.search(r"(?m)^ *subiect(?:e)? *$", folded):
         metadata["document_type"] = "subiect"
-    if re.search(r"\b(?:toate subiectele sunt obligatorii|timpul de lucru|barem de evaluare)\b", folded):
+    if (re.search(r"\b(?:toate subiectele sunt obligatorii|timpul de lucru|barem de evaluare)\b", folded)
+            or (pages and re.search(r"(?im)^[ \t]*timp de lucru\s*:", pages[-1]))):
         metadata["language"] = "ro"
     return metadata
 
@@ -223,6 +266,11 @@ def positioned_page(page, flags):
         (index, line["spans"]) for index, line in enumerate(lines)
         if line["dir"] == (1.0, 0.0)
     ]
+    # MathType can store the final "1." in an equation as its own PDF line.
+    # Preserve the indentation of such fragments when flattening the page.
+    numbered = [line["bbox"][0] for line in lines
+                if NUMERIC_MARKER.match("".join(s["text"] for s in line["spans"]))]
+    number_margin = min(numbered, default=page.rect.x0)
     # Reattach an isolated exponent only if there is one nearby closing delimiter.
     detached = {}
     attachments = {}
@@ -267,7 +315,11 @@ def positioned_page(page, flags):
                 parts.append("^{" + exponents[0]["text"] + "}")
             previous = span
         parts.append("}" * depth)
-        result.append("".join(parts))
+        value = "".join(parts)
+        if (line["bbox"][0] > number_margin + 12
+                and NUMERIC_MARKER.fullmatch(value.strip())):
+            value = "    " + value
+        result.append(value)
     return "\n".join(result)
 
 
@@ -283,7 +335,13 @@ def extract(pdf, ocr, language, math_layout=False, native_text=False):
         import pymupdf
 
         with pymupdf.open(pdf) as document:
-            pages = [page.get_text("text", sort=True) for page in document]
+            pages = []
+            for page in document:
+                text = page.get_text("text", sort=True)
+                # Sorting can put raised math before an inline scored heading.
+                if re.search(rf"\S[ \t]+\d+[.)][ \t]*{SCORE}", text, re.I):
+                    text = positioned_page(page, pymupdf.TEXTFLAGS_TEXT)
+                pages.append(text)
     elif math_layout:
         pages = positioned_pages(pdf)
     else:
@@ -323,7 +381,7 @@ def heading_number(label):
 
 
 def page_headings(page, words):
-    """Asociază titlul din stânga cu punctajul aflat pe același rând."""
+    """Permite punctajul înainte sau după titlu, pe același rând."""
     headings = []
     for word in words:
         if word[4].casefold() not in {"problema", "subiectul"}:
@@ -334,8 +392,6 @@ def page_headings(page, words):
             (w for w in words if abs((w[1] + w[3]) / 2 - middle) <= tolerance),
             key=lambda w: w[0],
         )
-        if row[0] != word:
-            continue
         text = " ".join(w[4] for w in row)
         if not MARKER.match(text):
             continue
@@ -344,32 +400,61 @@ def page_headings(page, words):
             raise ValueError(f"Pagina {page.number + 1}: verifică rândul titlului {text!r}.")
         # The full heading belongs to the source page. Keep the label as metadata.
         headings.append((min(w[1] for w in row), max(w[3] for w in row),
-                         match[1], text))
+                         match["label"], text))
     return sorted(headings)
 
 
-def numbered_headings(page, words):
-    """Locate inline numbers and keep the glyph box to mask only the number."""
+def scored_top(page, y, height):
+    """Keep tall fractions and matrices above the number's baseline in the crop."""
     import pymupdf
 
+    # Look up to two text lines above the number for the nearest clear gap.
+    clip = (page.rect.x0, max(page.rect.y0, y - 2 * height), page.rect.x1, y)
+    if clip[1] >= y:
+        return y
+    pix = page.get_pixmap(clip=clip, matrix=pymupdf.Matrix(2, 2),
+                          colorspace=pymupdf.csGRAY, alpha=False)
+    pixels = pix.samples
+    gap = 0
+    for i in reversed(range(pix.height)):
+        if min(pixels[i * pix.stride:(i + 1) * pix.stride], default=255) >= 235:
+            gap += 1
+            if gap == 3:
+                return (pix.y + i + 1) / 2
+        else:
+            gap = 0
+    return max(page.rect.y0, y - 0.15 * height)
+
+
+def numbered_headings(page, words, *, bottom=None):
+    """Mask the inline number and its optional score, preserving the first words."""
+    import pymupdf
+
+    if bottom is None:
+        bottom = question_bottom(page, words)
     rows = []
     for block in page.get_text("rawdict", flags=pymupdf.TEXTFLAGS_TEXT)["blocks"]:
         for line in block.get("lines", []):
             chars = [ch for span in line["spans"] for ch in span["chars"]]
-            prefix = NUMERIC_MARKER.match("".join(ch["c"] for ch in chars))
+            line_text = "".join(ch["c"] for ch in chars)
+            prefix = NUMERIC_MARKER.match(line_text)
             if not prefix:
                 continue
-            boxes = [ch["bbox"] for ch in chars[:prefix.end()] if not ch["c"].isspace()]
+            score = INLINE_SCORE.match(line_text, prefix.end())
+            stop = score.end() if score else prefix.end()
+            boxes = [ch["bbox"] for ch in chars[:stop] if not ch["c"].isspace()]
             x0, y0 = min(b[0] for b in boxes), min(b[1] for b in boxes)
             x1, y1 = max(b[2] for b in boxes), max(b[3] for b in boxes)
+            if (y0 + y1) / 2 >= bottom:
+                continue
             height = y1 - y0
             # A PDF can store the middle of an equation in a separate text block.
             if any(w[2] <= x0 and abs((w[1] + w[3] - y0 - y1) / 2) < 0.4 * height
                    for w in words):
                 continue
-            start = max(page.rect.y0, y0 - 0.15 * height)
+            start = scored_top(page, y0, height) if score else max(page.rect.y0, y0 - 0.15 * height)
             label = f"Problema {prefix[1]}"
-            rows.append((start, start, label, prefix[0].strip(), (x0, y0, x1, y1)))
+            rows.append((start, start, label, line_text[:stop].strip(), (x0, y0, x1, y1)))
     if not rows:
         return []
     # Ignore indented lists within a problem. The question numbers share a margin.
@@ -377,18 +462,48 @@ def numbered_headings(page, words):
     return sorted(row for row in rows if row[4][0] - margin <= 12)
 
 
-def footer_position(page, words, after):
+def question_bottom(page, words):
+    if page.number + 1 != len(page.parent):
+        return page.rect.y1
+    after = page.rect.y0
+    if page.number == 0:
+        after = min((w[1] for w in words if NUMERIC_MARKER.match(w[4])), default=after)
+    return footer_position(page, words, after)
+
+
+def footer_position(page, words, after, *, named=False):
     """Separate the final exam instructions from the last problem."""
     tail = sorted((w for w in words if w[1] > after), key=lambda w: (w[1], w[0]))
+    starts = {"timp", "timpul", "etapa"} if named else {"notă", "nota", "toate", "1.", "1)"}
     for word in tail:
-        if word[4].casefold().rstrip(":") not in {"notă", "nota", "toate"}:
+        if word[4].casefold().rstrip(":") not in starts:
             continue
         top = word[1]
         text = page.get_text("text", clip=(page.rect.x0, top - 1, page.rect.x1, page.rect.y1),
                              sort=True)
-        if EXAM_FOOTER.match(text.lstrip()):
+        text = text.lstrip()
+        if named:
+            if NAMED_FOOTER.match(text):
+                return top
+            continue
+        match = EXAM_FOOTER.match(text)
+        if match and not has_later_question(text[match.end():], match[0]):
             return top
     return page.rect.y1
+
+
+def strip_credit(words, top, bottom):
+    """Find an isolated credit line below the math before running OCR."""
+    inside = [w for w in words if top <= (w[1] + w[3]) / 2 < bottom]
+    if not inside:
+        return bottom, None
+    last = max(inside, key=lambda w: w[1] + w[3])
+    line = sorted((w for w in inside if abs(w[1] + w[3] - last[1] - last[3])
+                   < last[3] - last[1]), key=lambda w: w[0])
+    credit = credit_line(" ".join(w[4] for w in line))
+    if credit:
+        return min(w[1] for w in line), credit
+    return bottom, None
 
 
 ANGLE_TEX = {"∠": r"\angle", "∡": r"\measuredangle", "∢": r"\sphericalangle"}
@@ -480,11 +595,12 @@ def classify_token(value, first):
     return value, "text"
 
 
-def native_pieces(page, top, bottom, skip_box=None):
+def native_pieces(page, top, bottom, skip_box=None, *, extra_masks=()):
     """Citește caracterele înainte de a grupa fragmente din fonturi diferite."""
     import pymupdf
 
     chars = []
+    masks = [skip_box, *extra_masks] if skip_box else extra_masks
     for block in page.get_text("rawdict", flags=pymupdf.TEXTFLAGS_TEXT)["blocks"]:
         for line in block.get("lines", []):
             for span in line["spans"]:
@@ -495,8 +611,9 @@ def native_pieces(page, top, bottom, skip_box=None):
                     left, y0, right, y1 = char["bbox"]
                     y = char["origin"][1] - size * 0.32
                     if top <= y < bottom:
-                        if (skip_box and skip_box[0] <= (left + right) / 2 <= skip_box[2]
-                                and skip_box[1] <= (y0 + y1) / 2 <= skip_box[3]):
+                        if masks and any(x0 <= (left + right) / 2 <= x1
+                                         and lo <= (y0 + y1) / 2 <= hi
+                                         for x0, lo, x1, hi in masks):
                             continue
                         value = char["c"]
                         if symbol:
@@ -1007,6 +1124,22 @@ def merge_recognition(pieces, boxes, origin, scale, warnings, crop=None):
     return [p for i, p in enumerate(pieces) if i not in replaced] + inserts
 
 
+def subpart_score_boxes(words, top, bottom):
+    """Mask a score only when it immediately precedes a subpart such as a)."""
+    for word in words:
+        left, y0, right, y1, value = word[:5]
+        middle = (y0 + y1) / 2
+        if not (top <= middle < bottom and re.fullmatch(SCORE, value, re.I)):
+            continue
+        height = y1 - y0
+        row = [w for w in words if abs((w[1] + w[3]) / 2 - middle) < 0.4 * height]
+        if any(w[0] < left for w in row):
+            continue
+        following = min((w for w in row if w[0] >= right), default=None)
+        if following and following[0] - right < 2 * height and re.fullmatch(r"[a-z][.)]", following[4]):
+            yield word[:4]
+
+
 def recognize_strip(page, top, bottom, words, segment, skip_box=None):
     from PIL import Image, ImageOps
 
@@ -1016,8 +1149,8 @@ def recognize_strip(page, top, bottom, words, segment, skip_box=None):
         return ""
     image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
     scale = OCR_DPI / 72
-    if skip_box:
-        x0, y0, x1, y1 = skip_box
+    extra_masks = list(subpart_score_boxes(words, top, bottom))
+    for x0, y0, x1, y1 in ([skip_box] if skip_box else []) + extra_masks:
         image.paste("white", (int(x0 * scale) - pix.x, int(y0 * scale) - pix.y,
                               int(x1 * scale) + 1 - pix.x, int(y1 * scale) + 1 - pix.y))
     ink = image.convert("L").point(lambda value: 255 if value < 215 else 0).getbbox()
@@ -1027,7 +1160,7 @@ def recognize_strip(page, top, bottom, words, segment, skip_box=None):
     location = f"Pagina {page.number + 1}, {segment['label']}"
     warnings = set()
     origin = (pix.x + ink[0] - CROP_MARGIN, pix.y + ink[1] - CROP_MARGIN)
-    pieces = join_units(native_pieces(page, top, bottom, skip_box))
+    pieces = join_units(native_pieces(page, top, bottom, skip_box, extra_masks=extra_masks))
     pieces = join_scripts(pieces, warnings)
     pieces = join_fractions(sorted(pieces, key=lambda p: p.y), image, (pix.x, pix.y), scale, warnings)
     pieces = native_displays(page, pieces)
@@ -1087,8 +1220,10 @@ def extract_ordered(pdf, expected=None):
             layouts.append((words, [(*row, None) for row in rows]))
         numeric = not numbers
         if numeric:
-            layouts = [(words, numbered_headings(page, words))
-                       for page, (words, _) in zip(document, layouts)]
+            # A numbered footer must be excluded before margin and sequence checks.
+            bottoms = [question_bottom(page, words) for page, (words, _) in zip(document, layouts)]
+            layouts = [(words, numbered_headings(page, words, bottom=bottom))
+                       for page, (words, _), bottom in zip(document, layouts, bottoms)]
             numbers = [heading_number(row[2]) for _, rows in layouts for row in rows]
         if not numbers:
             raise ValueError("PDF-ul are text, dar nu am găsit titluri de forma «Problema 1» sau «1. Enunț».")
@@ -1102,9 +1237,11 @@ def extract_ordered(pdf, expected=None):
             blocks = []
             top = page.rect.y0
             mask = None
-            bottom = page.rect.y1
-            if numeric and page_number == len(layouts):
-                bottom = footer_position(page, words, rows[-1][0] if rows else page.rect.y0)
+            scored = False
+            bottom = bottoms[page.number] if numeric else page.rect.y1
+            if not numeric and page_number == len(layouts):
+                after = rows[-1][1] if rows else page.rect.y0
+                bottom = footer_position(page, words, after, named=True)
             # The last boundary also handles a page containing only a continuation.
             for start, end, label, full_heading, next_mask in [
                 *rows, (bottom, bottom, None, None, None)
@@ -1114,13 +1251,20 @@ def extract_ordered(pdf, expected=None):
                         header = page.get_text("text", clip=(page.rect.x0, top, page.rect.x1, start), sort=True)
                         blocks.append(clean(header))
                     else:
-                        body = recognize_strip(page, top, start, words, current, mask)
+                        stop, credit = start, None
+                        if not numeric or (mask and scored):
+                            stop, credit = strip_credit(words, top, start)
+                        body = recognize_strip(page, top, stop, words, current, mask)
                         if body:
                             blocks.append(body)
                             current["fragments"].append(body)
                             current["last_page"] = page_number
+                        if credit:
+                            # Keep printed credits only in the full document text.
+                            blocks.append(credit)
                 if label is not None:
                     blocks.append(full_heading)
+                    scored = INLINE_SCORE.search(full_heading)
                     current = {"ordinal": len(segments) + 1, "label": label,
                                "first_page": page_number, "last_page": page_number,
                                "fragments": []}
@@ -1199,7 +1343,7 @@ def without_heading(statement, label):
     if not match or not isinstance(label, str):
         return statement
     expected = " ".join(label.split()).rstrip(".:)").strip().casefold()
-    if " ".join(match[0].split()).casefold() != expected:
+    if " ".join(match["label"].split()).casefold() != expected:
         return statement
     # Do not consume a minus sign or a subpart at the start of the next line.
     prefix = rf"^[ \t]*(?:[.:)–—]|-(?=\s|$))?(?:\s*{SCORE})?"
@@ -1207,7 +1351,7 @@ def without_heading(statement, label):
 
 
 def candidates(pages, math_layout=False):
-    joined = "\f\n".join(pages)
+    joined = question_text(pages)
     matches = list(MARKER.finditer(joined))
     numeric = not matches
     if numeric:
@@ -1220,12 +1364,26 @@ def candidates(pages, math_layout=False):
         numbers = [int(m[1]) for m in matches]
         if numbers != list(range(1, len(numbers) + 1)):
             raise ValueError(f"Numerotarea titlurilor trebuie verificată: {numbers}.")
-        footer = EXAM_FOOTER.search(joined, matches[-1].end())
-        if footer:
-            joined = joined[:footer.start()]
+    raised = ""
     for number, match in enumerate(matches, 1):
         end = matches[number].start() if number < len(matches) else len(joined)
         block = joined[match.end() if numeric else match.start():end].rstrip()
+        if numeric and (score := INLINE_SCORE.match(block)):
+            block = block[score.end():].lstrip(" \t")
+            block, raised = raised + block, ""
+            # A numerator from the next question can sort above its heading.
+            # Only move fragments on the same page past a confirmed source line.
+            next_scored = number < len(matches) and INLINE_SCORE.match(joined, matches[number].end())
+            lines = block.split("\n")
+            for idx in range(len(lines) - 1, 0, -1):
+                if credit_line(lines[idx]):
+                    raised = "\n".join(lines[idx + 1:]).strip()
+                    if raised:
+                        raised += "\n"
+                    block = "\n".join(lines[:idx]).rstrip()
+                    break
+                if not next_scored or "\f" in lines[idx] or re.search(r"[^\W\d_]{3,}", lines[idx]):
+                    break
         heading, separator, body = block.partition("\n")
         heading = re.sub(rf"[ \t]*{SCORE}[ \t]*$",
                          "", heading, flags=re.IGNORECASE)
@@ -1233,7 +1391,12 @@ def candidates(pages, math_layout=False):
             rf"(?im)^[ \t]*{SCORE}[ \t]*(?:\n|$)",
             "", body,
         )
-        label = f"Problema {number}" if numeric else match.group().strip()
+        if not numeric:
+            body = SUBPART_SCORE.sub("", body)
+            before, newline, last = body.rpartition("\n")
+            if newline and credit_line(last):
+                body = before.rstrip()
+        label = f"Problema {number}" if numeric else match["label"]
         block_text = (heading + separator + body).replace("\f", "\n\n").strip()
         statement = block_text if numeric else without_heading(block_text, label)
         if not statement:
@@ -1461,7 +1624,7 @@ def _local_type(origin, pages, default):
         return "subiect"
     if any(MARKER.search(page) for page in pages):
         return "subiect"
-    numbers = [int(m[1]) for page in pages for m in NUMERIC_MARKER.finditer(page)]
+    numbers = [int(m[1]) for m in NUMERIC_MARKER.finditer(question_text(pages))]
     if len(numbers) >= 2 and numbers == list(range(1, len(numbers) + 1)):
         return "subiect"
     return None
